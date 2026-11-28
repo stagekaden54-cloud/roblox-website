@@ -20,8 +20,14 @@ test('homepage has its own title and renders the legacy landing area', async ({ 
   expect(pageErrors).toEqual([]);
 });
 
-test('More navigation opens, closes, and supports Escape', async ({ page }) => {
+test('More navigation opens, closes, and supports Escape', async ({ page, isMobile }) => {
   await page.goto('/');
+  const mobileToggle = page.getByRole('button', { name: /navigation/ });
+  if (isMobile) {
+    await expect(mobileToggle).toBeVisible();
+  } else {
+    await expect(mobileToggle).toBeHidden();
+  }
   await openMobileNavigation(page);
 
   const toggle = page.getByRole('button', { name: 'More' });
@@ -32,16 +38,30 @@ test('More navigation opens, closes, and supports Escape', async ({ page }) => {
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   await expect(menu).toBeVisible();
 
+  await page.keyboard.press('Tab');
+  await expect(menu.getByRole('link', { name: 'Browse games' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(menu).toBeHidden();
-  await expect(page.locator('#mobileNavigationToggle')).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.locator('#mobileNavigationToggle')).toBeFocused();
+  if (isMobile) {
+    await expect(mobileToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(mobileToggle).toBeFocused();
+    await expect(toggle).toBeHidden();
+    await openMobileNavigation(page);
+  } else {
+    await expect(toggle).toBeFocused();
+  }
 
-  // Escape also closes the mobile navigation, so reopen it before
-  // checking the More control's collapsed state.
-  await openMobileNavigation(page);
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await expect(menu).toBeHidden();
+});
+
+test('Escape leaves keyboard focus alone when navigation is closed', async ({ page }) => {
+  await page.goto('/');
+  const logo = page.getByRole('link', { name: 'BLOCK16 home' });
+  await page.keyboard.press('Tab');
+  await expect(logo).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(logo).toBeFocused();
 });
 
 test('Games page loads its catalogue and local search works', async ({ page }) => {

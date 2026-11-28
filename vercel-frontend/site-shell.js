@@ -68,10 +68,17 @@
     if (!mount.contains(event.target)) closeMobile();
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') {
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    const mobileOpen = mobileToggle.getClientRects().length > 0 &&
+      mobileToggle.getAttribute('aria-expanded') === 'true';
+
+    if (mobileOpen) {
       closeMore();
       closeMobile();
       mobileToggle.focus();
+    } else if (!dropdown.hidden) {
+      closeMore();
+      toggle.focus();
     }
   });
   navigation.querySelectorAll('a').forEach(link => {
