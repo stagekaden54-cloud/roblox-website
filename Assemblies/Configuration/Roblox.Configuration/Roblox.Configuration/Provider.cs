@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Configuration;
 using System.Configuration.Provider;
 using System.IO;
@@ -67,19 +68,34 @@ public class Provider : SettingsProvider
 		_RobloxConfigurationSection = ConfigurationManager.GetSection("robloxConfigurationProvider") as ProviderConfigSection;
 		if (_RobloxConfigurationSection != null)
 		{
-			GroupConfigElement groupConfiguration = GetGroupConfiguration();
-			string text = (_ServiceEndpoint = groupConfiguration.ConfigurationServiceEndpoint);
-			_ConfigurationClient = new ConfigurationServiceProvider(text);
-			_ConfigurationServiceFetcher = new ConfigurationServiceFetcher(_ConfigurationClient);
-			Utilities.LogInformation($"Roblox.Configuration.Provider static init API Client pointing to endpoint {text}");
-			TimeSpan updateInterval = groupConfiguration.UpdateInterval;
-			_Timer = new SelfDisposingTimer(RefreshRegisteredProviders, updateInterval, updateInterval);
 			_RegisteredProviders = new ConcurrentDictionary<string, Provider>();
-			Utilities.LogInformation($"Roblox.Configuration.Provider static init Timer created, refresh every {updateInterval}");
+			GroupConfigElement groupConfiguration = GetGroupConfiguration();
+			if (groupConfiguration != null &&
+				groupConfiguration.UseConfigurationService &&
+				!string.IsNullOrWhiteSpace(groupConfiguration.ConfigurationServiceEndpoint))
+			{
+				string endpoint = ValidateConfigurationServiceEndpoint(groupConfiguration.ConfigurationServiceEndpoint);
+				_ServiceEndpoint = endpoint;
+				_ConfigurationClient = new ConfigurationServiceProvider(endpoint);
+				_ConfigurationServiceFetcher = new ConfigurationServiceFetcher(_ConfigurationClient);
+				Utilities.LogInformation($"Roblox.Configuration.Provider remote configuration enabled for host {new Uri(endpoint).Host}");
+				TimeSpan updateInterval = groupConfiguration.UpdateInterval;
+				if (updateInterval > TimeSpan.Zero)
+				{
+					_Timer = new SelfDisposingTimer(RefreshRegisteredProviders, updateInterval, updateInterval);
+					Utilities.LogInformation($"Roblox.Configuration.Provider refresh timer created; interval {updateInterval}");
+				}
+			}
+			else
+			{
+				_ServiceEndpoint = string.Empty;
+				Utilities.LogInformation("Remote configuration service is disabled; local settings and process environment overrides remain available.");
+			}
 		}
 		else
 		{
-			Utilities.LogWarning("No config file found with robloxConfigurationProvider");
+			_RegisteredProviders = new ConcurrentDictionary<string, Provider>();
+			Utilities.LogWarning("No config file found with robloxConfigurationProvider; using local settings.");
 		}
 	}
 
@@ -138,6 +154,21 @@ public class Provider : SettingsProvider
 		return result;
 	}
 
+	private static string ValidateConfigurationServiceEndpoint(string endpoint)
+	{
+		Uri uri;
+		if (!Uri.TryCreate(endpoint, UriKind.Absolute, out uri) ||
+			!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+			!string.IsNullOrEmpty(uri.UserInfo) ||
+			!string.IsNullOrEmpty(uri.Query) ||
+			!string.IsNullOrEmpty(uri.Fragment))
+		{
+			throw new ConfigurationErrorsException(
+				"Remote configuration requires an absolute HTTPS endpoint without embedded credentials, query strings, or fragments.");
+		}
+		return uri.AbsoluteUri.TrimEnd('/') + "/";
+	}
+
 	public override void Initialize(string name, NameValueCollection col)
 	{
 		if (_InitReentryGuard)
@@ -164,23 +195,25 @@ public class Provider : SettingsProvider
 		OneTimeInitializeFromContext(context);
 		if (_AlternateSettings != null)
 		{
-			return _AlternateSettings.GetPropertyValues(context, collection);
+			SettingsPropertyValueCollection localValues = _AlternateSettings.GetPropertyValues(context, collection);
+			ApplyEnvironmentOverrides(collection, localValues);
+			return localValues;
 		}
 		LoadLocalOverrides(collection, out var settingsPropertyValueCollection, out var settingsProperties);
-		if (_ConfigurationClient == null)
+		if (_ConfigurationClient != null && _ConfigurationServiceFetcher != null)
 		{
-			return settingsPropertyValueCollection;
+			int maxAttempts = ((!_IsFirstFetch) ? 1 : 20);
+			DateTime minValue = DateTime.MinValue;
+			if (_HasSettings)
+			{
+				UpdateSettingsFromService(settingsProperties, maxAttempts, minValue);
+			}
+			if (_HasConnectionStrings)
+			{
+				UpdateConnectionStringsFromService(settingsProperties, maxAttempts, minValue);
+			}
 		}
-		int maxAttempts = ((!_IsFirstFetch) ? 1 : 20);
-		DateTime minValue = DateTime.MinValue;
-		if (_HasSettings)
-		{
-			UpdateSettingsFromService(settingsProperties, maxAttempts, minValue);
-		}
-		if (_HasConnectionStrings)
-		{
-			UpdateConnectionStringsFromService(settingsProperties, maxAttempts, minValue);
-		}
+		ApplyEnvironmentOverrides(collection, settingsPropertyValueCollection);
 		return settingsPropertyValueCollection;
 	}
 
@@ -205,6 +238,52 @@ public class Provider : SettingsProvider
 			}
 			settingsPropertyValueCollection.Add(val2);
 			settingsProperties[val.Name] = val2;
+		}
+	}
+
+	private void ApplyEnvironmentOverrides(SettingsPropertyCollection properties, SettingsPropertyValueCollection values)
+	{
+		foreach (SettingsProperty property in properties)
+		{
+			string settingName = $"{_GroupName}.{property.Name}";
+			string environmentVariableName = "BLOCK16_SETTINGS__" + settingName.Replace(".", "__").ToUpperInvariant();
+			string rawValue = Environment.GetEnvironmentVariable(environmentVariableName);
+			if (rawValue == null)
+			{
+				continue;
+			}
+
+			SettingsPropertyValue settingValue = values[property.Name];
+			if (settingValue == null)
+			{
+				continue;
+			}
+
+			try
+			{
+				Type targetType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+				object convertedValue;
+				if (targetType == typeof(string))
+				{
+					convertedValue = rawValue;
+				}
+				else
+				{
+					TypeConverter converter = TypeDescriptor.GetConverter(targetType);
+					if (!converter.CanConvertFrom(typeof(string)))
+					{
+						throw new InvalidOperationException();
+					}
+					convertedValue = converter.ConvertFromInvariantString(rawValue);
+				}
+				settingValue.PropertyValue = convertedValue;
+			}
+			catch
+			{
+				// Never include the supplied value in an exception or log; it may be a secret.
+				throw new ConfigurationErrorsException(
+					$"Environment variable '{environmentVariableName}' is not a valid value for setting '{settingName}' ({property.PropertyType.FullName}).");
+			}
 		}
 	}
 
@@ -331,7 +410,9 @@ public class Provider : SettingsProvider
 			DetectSettingsAndConnectionStringInClass(context);
 			GroupConfigElement groupConfiguration = GetGroupConfiguration(_GroupName);
 			DetectFileSystemOverridesForGroup(groupConfiguration);
-			if (string.IsNullOrEmpty(groupConfiguration?.ConfigurationServiceEndpoint))
+			if (groupConfiguration == null ||
+				!groupConfiguration.UseConfigurationService ||
+				string.IsNullOrWhiteSpace(groupConfiguration.ConfigurationServiceEndpoint))
 			{
 				DetectAlternateSettings();
 			}
