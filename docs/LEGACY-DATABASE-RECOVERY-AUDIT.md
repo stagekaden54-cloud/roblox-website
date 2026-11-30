@@ -141,7 +141,64 @@ The website's `AppDbContext` is an empty EF Core context, while the API context 
 | PostgreSQL webserver schema | 109 migration scripts and repository-specific services | **Recoverable only for that separate stack, subject to migration-runner review** | Use as a reference, not as the canonical ASP.NET database |
 | Legacy master/client repository | Client and SQL Server access infrastructure, no schema exports found | **No database schema recovered** | Trace client/API expectations after server data dependencies are mapped |
 
-## 6. Recommended next phase
+## 6. Legacy data-access dependency map
+
+This section traces representative DAL and website entry-point files from the legacy `2016` branch. It identifies database contracts and stored-procedure names referenced by code; it does **not** recover the underlying table definitions or stored-procedure bodies.
+
+### 6.1 Core account and identity path
+
+| Capability | Source class / entry point | Database key | Stored-procedure contract observed | Schema status |
+|---|---|---|---|---|
+| Account records | `Roblox.DataAccess.AccountDAL` | `RobloxAccounts` | `AccountsV2_GetAccountV2ByID`, `AccountsV2_GetAccountsV2ByIDs`, `AccountsV2_GetAccountV2ByName` | Referenced in code; DDL and procedure bodies not found |
+| User records | `Roblox.DataAccess.UserDAL` | `RobloxUsers` | `UsersV2_GetUserV2ByID`, `UsersV2_GetUserV2ByAccountID`, `UsersV2_GetUserV2sByIDs` | Referenced in code; DDL and procedure bodies not found |
+| Account security tickets | `Roblox.DataAccess.AccountSecurityTicketDAL` | `RobloxAccountSecurity` | Insert/update/delete/get by ID or GUID; valid-ticket queries by account ID | Referenced in code; DDL and procedure bodies not found |
+| Email verification/address links | `Roblox.DataAccess.AccountEmailAddressDAL` | `RobloxEmailAddresses` | Insert/update/delete/get; valid and verified address lookups | Referenced in code; DDL and procedure bodies not found |
+| Session tokens | `Roblox.Platform.Authentication.Entities.SessionTokenDAL` | `RobloxAuthentication` | `SessionTokensV2_InsertSessionToken`, `...GetSessionTokenByID`, `...GetSessionTokenByToken`, `...GetSessionTokenIDsByAccountID_Paged` | Referenced in code; DDL and procedure bodies not found |
+
+The account and user records are deliberately split across two database keys. Account security and email-address data are also separate. A replacement that collapses these into a single table would not be a faithful restoration of the observed DAL contracts.
+
+### 6.2 Assets, versions, avatars, and game data
+
+| Capability | Source class | Database key | Stored-procedure contract observed | Schema status |
+|---|---|---|---|---|
+| Asset metadata | `Roblox.DataAccess.AssetDAL` | `RobloxAssets` | `AssetsV2_InsertAsset`, `AssetsV2_UpdateAssetByID`, `AssetsV2_GetAssetByID`, `AssetsV2_GetAssetsByIDs`, creator/archived listing procedures | Referenced in code; DDL and procedure bodies not found |
+| Asset versions | `Roblox.DataAccess.AssetVersionDAL` | `RobloxAssetVersions` | `AssetVersionsV2_InsertAssetVersion`, `...GetAssetVersionByID`, `...GetAssetVersionByAssetIDAndVersionNumber`, asset-version ID listings | Referenced in code; DDL and procedure bodies not found |
+| User avatars | `Roblox.UserAvatarDAL` | `RobloxAvatars` | `UserAvatars_GetOrCreateUserAvatar`, get/update/delete and multi-get procedures | Referenced in code; DDL and procedure bodies not found |
+| Universe avatar settings | `UniverseAvatarSettingDAL` | `RobloxAvatars` | `UniverseAvatarSettings_GetOrCreateUniverseAvatarSetting` plus get/insert/update/delete | Referenced in code; DDL and procedure bodies not found |
+| Place attributes | `Roblox.Platform.Assets.Places.Entities.PlaceAttributeDAL` | `RobloxGames` | `PlaceAttributes_GetOrCreatePlaceAttribute`, insert/update/delete/get and universe lookups | Referenced in code; DDL and procedure bodies not found |
+| Game attributes | `Roblox.Platform.Games.Entities.GameAttributesDAL` | `RobloxGameAttributes` | `GameAttributes_GetOrCreateGameAttribute`, insert/update/delete and universe lookup | Referenced in code; DDL and procedure bodies not found |
+| Private servers | `Roblox.Platform.Games.Entities.PrivateServerDAL` | `RobloxGames` | `PrivateServersV2_InsertPrivateServer`, get by ID/access code, owner/universe listings and updates | Referenced in code; DDL and procedure bodies not found |
+| Place game passes | `Roblox.DataAccess.PlaceGamePassDAL` | `RobloxGamePasses` | `PlaceGamePasses_GetPlaceGamePassByID`, place/pass ID listings and counts | Referenced in code; DDL and procedure bodies not found |
+
+The sampled game-related code does not show one monolithic `RobloxGames` database: game attributes, game passes, asset metadata, asset versions, and avatar settings are split among separate logical databases. The exact place/asset storage boundary needs a broader DAL trace before schema design.
+
+### 6.3 Website integration and runtime readiness
+
+The database contracts above are not yet wired into a complete working website vertical:
+
+- `Website/Factories/AuthenticationDomainFactories.cs` contains a `DefaultCredentialValidator` whose `ValidateCredentials` returns `IsValid = true`, and whose `ValidateEmail` returns true. This is a permissive placeholder, **not real credential verification**. It must be replaced before any login endpoint is exposed.
+- `Website/Factories/MembershipDomainFactories.cs` installs `StubUserFactory` and `StubRoleSetValidator`. It fabricates users and IDs; its `GetCurrentUser` returns a hard-coded `Admin` user, and `IsPrivilegedUser` returns true. This is an explicit security blocker.
+- `Website/WebCode/Signup.cs` exposes signup validation and `CreateNew`, but the inspected source does not implement durable account/user creation.
+- `Website/Controllers/GamesController.cs` is commented out in the inspected source. `ProfileController.cs` contains only a skeletal/commented profile action. The `Join`, `GetCurrentUser`, `GameServer`, `LoadPlaceInfo`, and `Visit` handlers are placeholder handlers rather than a working game-launch path.
+- `LoginService.asmx.cs` delegates login validation to ASP.NET Membership. It does not remove the need for a real membership provider and a safe credential validator.
+
+**Critical security conclusion:** the current legacy factory stubs are unsafe for any public or shared deployment. In particular, a validator that accepts every credential and a membership factory that marks the synthetic current user privileged must be treated as test-only code. Do not expose the legacy website, authentication routes, or administrative functionality until these factories are replaced and negative/positive authentication tests pass.
+
+### 6.4 First viable restoration vertical
+
+The smallest coherent vertical to restore first is **account + user + session**, before game publishing or asset upload:
+
+1. `RobloxAccounts`: account identity and lookup by ID/name.
+2. `RobloxUsers`: user profile identity and account-to-user relationship.
+3. `RobloxEmailAddresses`: verified contact address state, if required by the chosen signup flow.
+4. `RobloxAccountSecurity`: only the specific security-ticket operations actually required by login/session flows.
+5. `RobloxAuthentication`: session-token persistence and lookup.
+
+Then add the dependent profile/avatar read path and asset metadata/version read path. Game/Universe/place launch should follow only after asset and user identity contracts are stable.
+
+For each stored procedure above, the next recovery evidence must be one of: an authorized original SQL definition, a verified database backup, a schema export, or a known-good deployment artifact. A procedure name in a DAL is not enough to recreate its parameter types, output columns, transaction behavior, indexes, constraints, or side effects.
+
+## 7. Recommended next phase
 
 Do not create a replacement schema yet. The next work should be a **legacy data-access dependency map** for the smallest useful BLOCK16 vertical:
 
