@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - block16-rebrand
+      - block16-aspnet-restoration
     paths:
       - '.github/workflows/block16-aspnet-framework-build.yml'
       - 'Website/**'
