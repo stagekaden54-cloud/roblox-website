@@ -81,6 +81,21 @@ jobs:
             throw 'Tracked machine-key values must not contain fixed keys.'
           }
 
+          [xml]$providerConfig = Get-Content 'Website/App_Data/Configuration/Roblox.Configuration.config' -Raw
+          $defaultProviderGroup = $providerConfig.DocumentElement.groups.group |
+            Where-Object { $_.groupName -eq '*' }
+          if (-not $defaultProviderGroup -or
+              $defaultProviderGroup.useService -ne 'False' -or
+              -not [string]::IsNullOrWhiteSpace([string]$defaultProviderGroup.serviceEndpoint)) {
+            throw 'The legacy remote configuration service must remain disabled in tracked staging configuration.'
+          }
+
+          $providerSource = Get-Content 'Assemblies/Configuration/Roblox.Configuration/Roblox.Configuration/Provider.cs' -Raw
+          if ($providerSource -notmatch 'BLOCK16_SETTINGS__' -or
+              $providerSource -notmatch 'UriSchemeHttps') {
+            throw 'The legacy provider must retain environment overrides and HTTPS endpoint validation.'
+          }
+
           $webConfigText = Get-Content 'Website/Web.config' -Raw
           if ($webConfigText -notmatch '(?s)<location path="Admi">.*?<deny users="\*"') {
             throw 'The legacy admin path must remain explicitly denied.'

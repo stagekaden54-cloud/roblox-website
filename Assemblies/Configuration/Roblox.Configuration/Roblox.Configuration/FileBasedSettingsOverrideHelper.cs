@@ -83,7 +83,8 @@ public class FileBasedSettingsOverrideHelper
 		}
 		catch (Exception arg)
 		{
-			errorLogger?.Invoke($"There was an exception while reading file-based override settings. FileContents:{fileContent} Exception:{arg}", new object[0]);
+			// Configuration files may contain credentials. Do not write their contents to logs.
+			errorLogger?.Invoke($"There was an exception while reading file-based override settings. Exception type: {arg.GetType().Name}", new object[0]);
 			return null;
 		}
 	}
